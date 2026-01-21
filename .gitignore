@@ -1,0 +1,6 @@
+*.txt
+*.txt.*
+*.png
+*.jpeg
+logDir/
+.idea/
