@@ -28,6 +28,7 @@ log_start_timestamp = None  # 日志时间起点（首次显示时设）
 scroll_job = None
 resume_job = None
 has_playback_started = False  # 是否已经启动过回放
+auto_play_paused = False  # ← 新增：是否暂停自动播放
 
 
 def parse_timestamp(line):
@@ -133,7 +134,7 @@ def resume_playback_from_current_view():
 def schedule_realtime_update():
     global scroll_job, playback_start_real_time, log_start_timestamp, has_playback_started
 
-    if not visible or not text_widget or not timestamps:
+    if not visible or not text_widget or not timestamps or auto_play_paused:
         scroll_job = None
         return
 
@@ -196,6 +197,17 @@ def toggle_overlay():
         if root:
             root.withdraw()
 
+def toggle_auto_play(event=None):
+    global auto_play_paused, scroll_job
+    auto_play_paused = not auto_play_paused
+
+    if auto_play_paused:
+        if scroll_job:
+            root.after_cancel(scroll_job)
+            scroll_job = None
+    else:
+        if visible and timestamps:
+            schedule_realtime_update()
 
 def create_overlay_window():
     global root, text_widget
@@ -229,6 +241,7 @@ def create_overlay_window():
     text_widget.bind("<MouseWheel>", on_mouse_wheel)
     text_widget.bind("<Button-4>", on_mouse_wheel)
     text_widget.bind("<Button-5>", on_mouse_wheel)
+    text_widget.bind("<Button-2>", toggle_auto_play)      # ← 中键暂停/恢复
     root.bind("<Button-1>", lambda e: toggle_overlay())
 
 
