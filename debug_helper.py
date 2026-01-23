@@ -8,11 +8,12 @@ import re
 from datetime import datetime
 
 # === 配置 ===
-LOG_FILE = "logDir/C1/INIT_NONE.txt.1"
+LOG_FILE = "INIT_NONE.txt.4"
 SHORTCUT = "ctrl+alt+l"
 BG_ALPHA = 0.3
 FONT_FAMILY = "Consolas"
 FONT_SIZE = 16
+RESUME_DELAY_MS = 1000
 
 # === 全局状态 ===
 root = None
@@ -20,27 +21,28 @@ text_widget = None
 visible = False
 log_lines = []
 timestamps = []
-current_line_index = 0  # 当前回放位置
-playback_paused = False  # 是否暂停回放
-scroll_job = None
-manual_override = False  # 用户是否手动滚动过
 
-TIMESTAMP_RE = re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})')
+# ⭐ 关键：这两个变量在整个程序生命周期内只初始化一次
+playback_start_real_time = None  # 现实时间起点（首次显示时设）
+log_start_timestamp = None  # 日志时间起点（首次显示时设）
+scroll_job = None
+resume_job = None
+has_playback_started = False  # 是否已经启动过回放
 
 
 def parse_timestamp(line):
-    match = TIMESTAMP_RE.match(line)
+    match = re.match(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})', line)
     if match:
         try:
             dt = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S,%f")
             return dt.timestamp()
-        except:
+        except ValueError:
             pass
     return None
 
 
 def load_log():
-    global log_lines, timestamps, current_line_index
+    global log_lines, timestamps, log_start_timestamp
     if not os.path.exists(LOG_FILE):
         log_lines = [f"[日志文件未找到: {LOG_FILE}]"]
         timestamps = [time.time()]
@@ -61,59 +63,114 @@ def load_log():
                 ts = timestamps[-1] + 0.001 if timestamps else time.time()
             timestamps.append(ts)
 
-    current_line_index = 0  # 重置回放位置
+
+def get_visible_line_index():
+    if not text_widget:
+        return 0
+    try:
+        first_visible = text_widget.index("@0,0")
+        line_num = int(first_visible.split('.')[0]) - 1
+        return max(0, min(line_num, len(log_lines) - 1))
+    except:
+        return 0
 
 
 def on_mouse_wheel(event):
-    """用户手动滚动，暂停回放"""
-    global manual_override, playback_paused
-    manual_override = True
-    playback_paused = True
-    cancel_scroll_job()
+    global scroll_job, resume_job
 
-
-def start_playback():
-    global current_line_index, playback_paused, manual_override
-    current_line_index = 0
-    playback_paused = False
-    manual_override = False
-    schedule_next_step()
-
-
-def schedule_next_step():
-    global scroll_job, current_line_index
-    if not visible or playback_paused or manual_override or not text_widget:
-        scroll_job = None
-        return
-
-    if current_line_index >= len(log_lines):
-        return  # 播放完毕
-
-    # 滚动到当前行（让其可见）
-    text_widget.yview(current_line_index)
-    # 可选：居中显示
-    text_widget.yview_scroll(-5, "units")
-
-    # 计算等到下一行的时间
-    if current_line_index + 1 < len(timestamps):
-        delta = timestamps[current_line_index + 1] - timestamps[current_line_index]
-        delay_ms = max(100, int(delta * 1000))  # 至少100ms
-    else:
-        delay_ms = 1000  # 最后一行每秒刷一次
-
-    current_line_index += 1
-    scroll_job = root.after(delay_ms, schedule_next_step)
-
-
-def cancel_scroll_job():
-    global scroll_job
+    # 取消自动回放和恢复计划
     if scroll_job:
         root.after_cancel(scroll_job)
         scroll_job = None
+    if resume_job:
+        root.after_cancel(resume_job)
+        resume_job = None
+
+    # 检查是否按住了 Ctrl（Windows/Linux 通用）
+    ctrl_pressed = (event.state & 4) != 0
+
+    if ctrl_pressed and timestamps:
+        # 快速滚动：3% 的总行数
+        total_lines = len(timestamps)
+        step = max(1, int(total_lines * 0.03))  # 至少 1 行
+
+        # 获取当前可视行（作为基准）
+        current_line = get_visible_line_index()
+
+        # 计算新位置
+        if event.num == 5 or event.delta < 0:  # 向下滚（Linux event.num=5, Windows delta<0）
+            new_line = min(current_line + step, total_lines - 1)
+        else:  # 向上滚
+            new_line = max(current_line - step, 0)
+
+        # 直接跳转
+        text_widget.yview(new_line)
+        text_widget.yview_scroll(-5, "units")  # 居中
+
+        # 触发自动恢复（因为这是主动快进/快退）
+
+    # 非 Ctrl 滚动：走原来的逻辑（暂停 + 1秒后恢复）
+    resume_job = root.after(RESUME_DELAY_MS, resume_playback_from_current_view)
+
+
+def resume_playback_from_current_view():
+    global playback_start_real_time, log_start_timestamp, resume_job, has_playback_started
+    resume_job = None
+    if not visible or not timestamps:
+        return
+
+    current_line = get_visible_line_index()
+    # 以当前行为新起点，但保持“连续性”：更新时间锚点
+    now = time.time()
+    new_log_time = timestamps[current_line]
+    # 保持时间差一致：现实时间流逝 = 日志时间流逝
+    playback_start_real_time = now
+    log_start_timestamp = new_log_time
+    has_playback_started = True
+    schedule_realtime_update()
+
+
+def schedule_realtime_update():
+    global scroll_job, playback_start_real_time, log_start_timestamp, has_playback_started
+
+    if not visible or not text_widget or not timestamps:
+        scroll_job = None
+        return
+
+    # 安全兜底：确保时间锚点已初始化
+    if playback_start_real_time is None or log_start_timestamp is None:
+        playback_start_real_time = time.time()
+        log_start_timestamp = timestamps[0]
+        has_playback_started = True
+
+    elapsed_real = time.time() - playback_start_real_time
+    target_log_time = log_start_timestamp + elapsed_real
+
+    current_index = 0
+    for i, ts in enumerate(timestamps):
+        if ts <= target_log_time:
+            current_index = i
+        else:
+            break
+
+    text_widget.yview(current_index)
+    text_widget.yview_scroll(-5, "units")
+
+    scroll_job = root.after(100, schedule_realtime_update)  # ← 注意：函数名，不加 ()
+
+
+def cancel_all_jobs():
+    global scroll_job, resume_job
+    if scroll_job:
+        root.after_cancel(scroll_job)
+        scroll_job = None
+    if resume_job:
+        root.after_cancel(resume_job)
+        resume_job = None
 
 
 def toggle_overlay():
-    global visible
+    global visible, has_playback_started
     visible = not visible
     if visible:
         if root is None:
@@ -121,9 +178,21 @@ def toggle_overlay():
         root.deiconify()
         root.lift()
         root.attributes("-topmost", True)
-        start_playback()  # 每次显示都从头开始回放
+
+        # ⭐⭐⭐ 关键：只在第一次显示时初始化时间锚点
+        if not has_playback_started:
+            if timestamps:
+                playback_start_real_time = time.time()
+                log_start_timestamp = timestamps[0]
+                has_playback_started = True
+            else:
+                return
+
+        # 无论是首次还是再次显示，都恢复自动回放
+        schedule_realtime_update()
     else:
-        cancel_scroll_job()
+        # 隐藏时只取消任务，但保留时间状态
+        cancel_all_jobs()
         if root:
             root.withdraw()
 
@@ -131,9 +200,9 @@ def toggle_overlay():
 def create_overlay_window():
     global root, text_widget
     root = tk.Tk()
-    root.title("Log Playback")
+    root.title("Log Playback (Persistent Time)")
     screen_width = root.winfo_screenwidth()
-    root.geometry(f"{screen_width}x200+0+0")
+    root.geometry(f"{screen_width}x600+0+0")  # ← 高度在这里改
     root.overrideredirect(True)
     root.attributes("-alpha", BG_ALPHA)
     root.attributes("-topmost", True)
@@ -157,11 +226,9 @@ def create_overlay_window():
     text_widget.insert("1.0", "".join(log_lines))
     text_widget.config(state="disabled")
 
-    # 绑定滚轮
-    text_widget.bind("<MouseWheel>", on_mouse_wheel)  # Windows
-    text_widget.bind("<Button-4>", on_mouse_wheel)  # Linux up
-    text_widget.bind("<Button-5>", on_mouse_wheel)  # Linux down
-
+    text_widget.bind("<MouseWheel>", on_mouse_wheel)
+    text_widget.bind("<Button-4>", on_mouse_wheel)
+    text_widget.bind("<Button-5>", on_mouse_wheel)
     root.bind("<Button-1>", lambda e: toggle_overlay())
 
 
@@ -173,10 +240,13 @@ def main():
     try:
         keyboard.add_hotkey(SHORTCUT, toggle_overlay)
     except Exception as e:
-        print(f"⚠️ 请以管理员身份运行: {e}")
+        print(f"⚠️ 请以管理员身份运行: {e}", file=sys.stderr)
         sys.exit(1)
 
-    print(f"✅ 启动成功！按 {SHORTCUT} 切换。日志将按时间间隔自动回放。")
+    print(f"✅ 启动成功！按 {SHORTCUT} 切换。")
+    print("   - 首次显示从日志开头开始")
+    print("   - 隐藏后再显示，继续从时间流中断处播放")
+    print("   - 滚动后停 1 秒，从当前位置继续")
     root.mainloop()
 
 
